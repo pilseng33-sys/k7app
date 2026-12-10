@@ -81,6 +81,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -1093,7 +1102,7 @@ private class PcRenderer(context: Context) {
     }
 
     fun renderPreview(cells: List<PcPlacement>, dx: Float, dy: Float, adj: List<Float> = PC_ZERO_ADJ): Bitmap {
-        val unit = 4.5f
+        val unit = 6f   // 확대해도 선명하도록 해상도를 높임
         val bmp = Bitmap.createBitmap((210f * unit).toInt(), (297f * unit).toInt(), Bitmap.Config.ARGB_8888)
         drawPage(Canvas(bmp), unit, cells, dx, dy, true, adj)
         return bmp
@@ -1762,6 +1771,113 @@ private fun PcCalibDialog(
     }
 }
 
+// 사용한 칸 번호들을 "1~5, 8" 처럼 보기 좋게 묶기 (화면에는 1번부터 표시)
+private fun pcFormatCells(cells: Set<Int>): String {
+    if (cells.isEmpty()) return "없음"
+    val s = cells.sorted()
+    val parts = ArrayList<String>()
+    var start = s[0]
+    var prev = s[0]
+    for (i in 1..s.size) {
+        val cur = if (i < s.size) s[i] else Int.MIN_VALUE
+        if (i < s.size && cur == prev + 1) {
+            prev = cur
+        } else {
+            parts.add(if (start == prev) "${start + 1}" else "${start + 1}~${prev + 1}")
+            if (i < s.size) {
+                start = cur
+                prev = cur
+            }
+        }
+    }
+    return parts.joinToString(", ") + "번"
+}
+
+// 몇 번부터 몇 번까지 한 번에 '사용한 칸'으로 표시하거나 해제
+@Composable
+private fun PcRangeDialog(
+    skipped: Set<Int>,
+    affected: (Set<Int>) -> Int,
+    onApply: (Set<Int>) -> Boolean,
+    onDismiss: () -> Unit
+) {
+    var confirmNext by remember { mutableStateOf<Set<Int>?>(null) }
+    var confirmCount by remember { mutableIntStateOf(0) }
+    var from by remember { mutableStateOf("") }
+    var to by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf("") }
+    PcDialogFrame(onDismiss = onDismiss) {
+        Text("사용한 칸 범위 지정", fontSize = 16.sp, fontWeight = FontWeight.Black, color = PcTextDark)
+        Text("1페이지의 칸 번호(1~32)를 입력하세요. 표시한 칸은 흐리게 가려지고 인쇄되지 않으며, 다른 칸의 가격표는 그 자리에 그대로 있습니다.", fontSize = 11.sp, color = PcTextSub)
+        Text("현재 사용한 칸: " + pcFormatCells(skipped), fontSize = 12.sp, fontWeight = FontWeight.Bold, color = PcTextDark)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            OutlinedTextField(
+                value = from,
+                onValueChange = { from = it.filter { ch -> ch.isDigit() }.take(2); error = "" },
+                label = { Text("시작 번호") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.weight(1f)
+            )
+            Text("~", fontSize = 18.sp, fontWeight = FontWeight.Black)
+            OutlinedTextField(
+                value = to,
+                onValueChange = { to = it.filter { ch -> ch.isDigit() }.take(2); error = "" },
+                label = { Text("끝 번호") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.weight(1f)
+            )
+        }
+        if (error.isNotEmpty()) Text(error, color = PcRed, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        fun range(): IntRange? {
+            val a = from.toIntOrNull()
+            // 끝 번호를 비워 두면 시작 번호 한 칸만
+            val b = if (to.isBlank()) a else to.toIntOrNull()
+            if (a == null || b == null || a < 1 || b > PC_CELLS_PER_PAGE || a > b) {
+                error = "1~${PC_CELLS_PER_PAGE} 사이에서 시작 번호가 끝 번호보다 크지 않게 입력하세요."
+                return null
+            }
+            return (a - 1)..(b - 1)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            PcSmallButton("사용한 칸으로 표시", Modifier.weight(1f)) {
+                val r = range() ?: return@PcSmallButton
+                val next = skipped + r.toSet()
+                val n = affected(next - skipped)
+                if (n > 0) {
+                    // 이미 가격표가 들어 있는 칸이면 목록에서 빠지므로 한 번 더 확인
+                    confirmNext = next
+                    confirmCount = n
+                } else if (onApply(next)) onDismiss()
+            }
+            PcSmallButton("표시 해제", Modifier.weight(1f), filled = false) {
+                val r = range() ?: return@PcSmallButton
+                if (onApply(skipped - r.toSet())) onDismiss()
+            }
+        }
+        val cn = confirmNext
+        if (cn != null) {
+            Text(
+                "선택한 칸에 담긴 가격표 ${confirmCount}개는 이미 인쇄한 것으로 보고 목록에서 뺍니다. 해당 칸은 흐리게 표시되고 인쇄되지 않으며, 나머지 가격표는 제자리에 그대로 남습니다. 진행할까요?",
+                fontSize = 12.sp, fontWeight = FontWeight.Bold, color = PcOrange
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                PcSmallButton("취소", Modifier.weight(1f), filled = false) { confirmNext = null }
+                PcSmallButton("진행", Modifier.weight(1f)) {
+                    if (onApply(cn)) onDismiss() else confirmNext = null
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            PcSmallButton("전체 해제", Modifier.weight(1f), filled = false) {
+                if (onApply(emptySet())) onDismiss()
+            }
+            PcSmallButton("닫기", Modifier.weight(1f), filled = false, onClick = onDismiss)
+        }
+    }
+}
+
 // 미리보기 창
 @Composable
 private fun PcPreviewDialog(
@@ -1772,6 +1888,7 @@ private fun PcPreviewDialog(
     dy: Float,
     adj: List<Float>,
     onCellTap: (Int, Int) -> Unit,
+    onRange: () -> Unit,
     onDismiss: () -> Unit
 ) {
     var page by remember { mutableIntStateOf(0) }
@@ -1780,6 +1897,16 @@ private fun PcPreviewDialog(
         renderer.renderPreview(placements.filter { it.page == page }, dx, dy, adj)
     }
     var imgSize by remember { mutableStateOf(IntSize.Zero) }
+    // 두 손가락 확대/축소 (1배~5배). 확대 중에는 한 손가락으로 끌어서 이동
+    var zoom by remember { mutableFloatStateOf(1f) }
+    var panX by remember { mutableFloatStateOf(0f) }
+    var panY by remember { mutableFloatStateOf(0f) }
+    var boxSize by remember { mutableStateOf(IntSize.Zero) }
+    LaunchedEffect(page) {
+        zoom = 1f
+        panX = 0f
+        panY = 0f
+    }
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
@@ -1796,33 +1923,93 @@ private fun PcPreviewDialog(
                     PcSmallButton("◀", Modifier.width(44.dp), enabled = page > 0, filled = false) { page-- }
                     Text("${page + 1} / $pages 페이지", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     PcSmallButton("▶", Modifier.width(44.dp), enabled = page < pages - 1, filled = false) { page++ }
+                    if (zoom > 1.01f) PcSmallButton("1배", Modifier.width(52.dp), filled = false) {
+                        zoom = 1f
+                        panX = 0f
+                        panY = 0f
+                    }
                     PcSmallButton("닫기", Modifier.width(60.dp), onClick = onDismiss)
                 }
                 Text(
-                    "칸 번호와 초록 띠는 화면 안내용이며 인쇄되지 않습니다.\n칸을 누르면 수정·삭제·'사용한 칸' 표시를 할 수 있습니다.",
+                    "칸 번호와 초록 띠는 화면 안내용이며 인쇄되지 않습니다.\n칸을 누르면 수정·삭제·'사용한 칸' 표시를 할 수 있습니다.\n두 손가락으로 벌리면 확대되고, 확대 중에는 한 손가락으로 끌어 이동합니다. ([1배]를 누르면 원래대로)",
                     fontSize = 10.sp, color = PcTextSub
                 )
+                PcSmallButton("1페이지 칸 범위로 사용한 칸 표시 (예: 1~5번)", Modifier.fillMaxWidth(), filled = false) { onRange() }
                 Column(modifier = Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = "가격표 미리보기",
-                        contentScale = ContentScale.FillBounds,
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .aspectRatio(210f / 297f)
-                            .onSizeChanged { imgSize = it }
-                            .pointerInput(page, imgSize) {
-                                detectTapGestures { off ->
-                                    if (imgSize.width > 0) {
-                                        val mmX = off.x / imgSize.width * 210f
-                                        val mmY = off.y / imgSize.height * 297f
-                                        val col = Math.floor(((mmX - 15.5f) / 43.75f).toDouble()).toInt()
-                                        val row = Math.floor(((mmY - 29f) / 29.3f).toDouble()).toInt()
-                                        if (col in 0..3 && row in 0..7) onCellTap(page, row * 4 + col)
-                                    }
+                            .clip(RectangleShape)
+                            .onSizeChanged { boxSize = it }
+                            .pointerInput(Unit) {
+                                awaitEachGesture {
+                                    awaitFirstDown(requireUnconsumed = false)
+                                    do {
+                                        val event = awaitPointerEvent()
+                                        val pressed = event.changes.count { it.pressed }
+                                        if (pressed >= 2 || zoom > 1.01f) {
+                                            val z = event.calculateZoom()
+                                            val pan = event.calculatePan()
+                                            var nz = zoom
+                                            var tx = panX
+                                            var ty = panY
+                                            if (pressed >= 2) {
+                                                nz = (zoom * z).coerceIn(1f, 5f)
+                                                val applied = nz / zoom
+                                                val c = event.calculateCentroid(useCurrent = true)
+                                                val cx = c.x - boxSize.width / 2f
+                                                val cy = c.y - boxSize.height / 2f
+                                                tx = cx - (cx - panX) * applied
+                                                ty = cy - (cy - panY) * applied
+                                            }
+                                            tx += pan.x
+                                            ty += pan.y
+                                            if (nz <= 1.01f) {
+                                                nz = 1f
+                                                tx = 0f
+                                                ty = 0f
+                                            } else {
+                                                val maxX = (nz - 1f) * boxSize.width / 2f
+                                                val maxY = (nz - 1f) * boxSize.height / 2f
+                                                tx = tx.coerceIn(-maxX, maxX)
+                                                ty = ty.coerceIn(-maxY, maxY)
+                                            }
+                                            zoom = nz
+                                            panX = tx
+                                            panY = ty
+                                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                        }
+                                    } while (event.changes.any { it.pressed })
                                 }
                             }
-                    )
+                    ) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = "가격표 미리보기",
+                            contentScale = ContentScale.FillBounds,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = zoom
+                                    scaleY = zoom
+                                    translationX = panX
+                                    translationY = panY
+                                }
+                                .onSizeChanged { imgSize = it }
+                                .pointerInput(page, imgSize) {
+                                    detectTapGestures { off ->
+                                        if (imgSize.width > 0) {
+                                            val mmX = off.x / imgSize.width * 210f
+                                            val mmY = off.y / imgSize.height * 297f
+                                            val col = Math.floor(((mmX - 15.5f) / 43.75f).toDouble()).toInt()
+                                            val row = Math.floor(((mmY - 29f) / 29.3f).toDouble()).toInt()
+                                            if (col in 0..3 && row in 0..7) onCellTap(page, row * 4 + col)
+                                        }
+                                    }
+                                }
+                        )
+                    }
                 }
             }
         }
@@ -1864,6 +2051,7 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
     var confirmClear by remember { mutableStateOf(false) }
     var editRequest by remember { mutableStateOf<PcEditRequest?>(null) }
     var cellAction by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var showRange by remember { mutableStateOf(false) }
     var barcodeView by remember { mutableStateOf<String?>(null) }
     var editConfirm by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
@@ -2702,7 +2890,33 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
             dy = dy,
             adj = adj,
             onCellTap = { p, c -> cellAction = Pair(p, c) },
+            onRange = { showRange = true },
             onDismiss = { showPreview = false }
+        )
+    }
+
+    if (showRange) {
+        PcRangeDialog(
+            skipped = skipped,
+            // 새로 가려질 칸(1페이지)에 이미 들어 있는 가격표 개수
+            affected = { newly -> placed.count { it.page == 0 && newly.contains(it.cell) } },
+            onApply = { next ->
+                val newly = next - skipped
+                // 새로 가려질 칸에 있던 가격표는 목록에서 빼고(이미 인쇄한 것), 나머지는 제자리에 둔다
+                val removeIdx = HashSet<Int>()
+                placed.forEachIndexed { i, pl -> if (pl.page == 0 && newly.contains(pl.cell)) removeIdx.add(i) }
+                val remain = items.filterIndexed { i, _ -> !removeIdx.contains(i) }
+                if (remain.size > pcCapacity(pages, next)) {
+                    showToast("이미 담은 가격표가 많아 표시할 수 없습니다. 먼저 목록을 줄이거나 페이지를 추가하세요.")
+                    false
+                } else {
+                    if (removeIdx.isNotEmpty()) commitItems(remain)
+                    skipped = next
+                    store.saveSkipped(next)
+                    true
+                }
+            },
+            onDismiss = { showRange = false }
         )
     }
 
