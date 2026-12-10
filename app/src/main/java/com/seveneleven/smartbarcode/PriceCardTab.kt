@@ -82,6 +82,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.input.pointer.PointerEventTimeoutCancellationException
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -113,6 +115,9 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
 import kotlinx.coroutines.delay
+import androidx.compose.foundation.gestures.scrollBy
+import kotlinx.coroutines.launch
+import androidx.compose.runtime.rememberCoroutineScope
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -1889,6 +1894,8 @@ private fun PcPreviewDialog(
     adj: List<Float>,
     onCellTap: (Int, Int) -> Unit,
     onRange: () -> Unit,
+    onDeleteCells: (Set<Pair<Int, Int>>) -> Unit,
+    onClearAll: () -> Unit,
     onDismiss: () -> Unit
 ) {
     var page by remember { mutableIntStateOf(0) }
@@ -1906,6 +1913,51 @@ private fun PcPreviewDialog(
         zoom = 1f
         panX = 0f
         panY = 0f
+    }
+
+    // 여러 개 선택 삭제: 가격표가 있는 칸을 꾹 누르면 선택 모드가 켜지고, 누른 채 끌면 지나간 칸이 모두 선택됨
+    val scrollState = rememberScrollState()
+    val dragScope = rememberCoroutineScope()
+    var viewH by remember { mutableIntStateOf(0) }
+    var selecting by remember { mutableStateOf(false) }
+    var selected by remember { mutableStateOf(setOf<Pair<Int, Int>>()) }
+    var confirmDel by remember { mutableStateOf(false) }
+    val itemCells = remember(placements, page) {
+        placements.filter { it.page == page && it.item != null }.map { it.cell }.toSet()
+    }
+    fun cellAt(off: androidx.compose.ui.geometry.Offset): Int? {
+        if (imgSize.width <= 0 || imgSize.height <= 0) return null
+        val mmX = off.x / imgSize.width * 210f
+        val mmY = off.y / imgSize.height * 297f
+        val col = Math.floor(((mmX - 15.5f) / 43.75f).toDouble()).toInt()
+        val row = Math.floor(((mmY - 29f) / 29.3f).toDouble()).toInt()
+        return if (col in 0..3 && row in 0..7) row * 4 + col else null
+    }
+    fun addCell(cell: Int) {
+        if (!itemCells.contains(cell)) return
+        selected = selected + Pair(page, cell)
+    }
+    fun toggleCell(cell: Int) {
+        if (!itemCells.contains(cell)) return
+        val key = Pair(page, cell)
+        selected = if (selected.contains(key)) selected - key else selected + key
+        if (selected.isEmpty()) selecting = false
+    }
+
+    if (confirmDel) {
+        PcDialogFrame(onDismiss = { confirmDel = false }) {
+            Text("선택한 가격표 ${selected.size}개를 삭제할까요?", fontSize = 15.sp, fontWeight = FontWeight.Black, color = PcTextDark)
+            Text("삭제하면 뒤에 있는 가격표가 앞 칸으로 당겨집니다.", fontSize = 12.sp, color = PcTextSub)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                PcSmallButton("취소", Modifier.weight(1f), filled = false) { confirmDel = false }
+                PcSmallButton("삭제", Modifier.weight(1f)) {
+                    onDeleteCells(selected)
+                    selected = emptySet()
+                    selecting = false
+                    confirmDel = false
+                }
+            }
+        }
     }
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
@@ -1931,11 +1983,22 @@ private fun PcPreviewDialog(
                     PcSmallButton("닫기", Modifier.width(60.dp), onClick = onDismiss)
                 }
                 Text(
-                    "칸 번호와 초록 띠는 화면 안내용이며 인쇄되지 않습니다.\n칸을 누르면 수정·삭제·'사용한 칸' 표시를 할 수 있습니다.\n두 손가락으로 벌리면 확대되고, 확대 중에는 한 손가락으로 끌어 이동합니다. ([1배]를 누르면 원래대로)",
+                    "칸 번호와 초록 띠는 화면 안내용이며 인쇄되지 않습니다.\n칸을 누르면 수정·삭제·'사용한 칸' 표시를 할 수 있습니다.\n가격표가 있는 칸을 꾹 누르면 선택 모드가 켜지고, 누른 채 끌거나 다른 칸을 눌러 여러 개를 골라 한 번에 삭제할 수 있습니다.\n두 손가락으로 벌리면 확대되고, 확대 중에는 한 손가락으로 끌어 이동합니다. ([1배]를 누르면 원래대로)",
                     fontSize = 10.sp, color = PcTextSub
                 )
                 PcSmallButton("1페이지 칸 범위로 사용한 칸 표시 (예: 1~5번)", Modifier.fillMaxWidth(), filled = false) { onRange() }
-                Column(modifier = Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                if (selecting) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        PcSmallButton("선택 취소", Modifier.weight(1f), filled = false) {
+                            selecting = false
+                            selected = emptySet()
+                        }
+                        PcSmallButton("선택 삭제 (${selected.size}개)", Modifier.weight(1.4f), enabled = selected.isNotEmpty()) { confirmDel = true }
+                    }
+                } else {
+                    PcSmallButton("전체 삭제", Modifier.fillMaxWidth(), enabled = placements.any { it.item != null }, filled = false) { onClearAll() }
+                }
+                Column(modifier = Modifier.weight(1f).onSizeChanged { viewH = it.height }.verticalScroll(scrollState)) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1948,7 +2011,7 @@ private fun PcPreviewDialog(
                                     do {
                                         val event = awaitPointerEvent()
                                         val pressed = event.changes.count { it.pressed }
-                                        if (pressed >= 2 || zoom > 1.01f) {
+                                        if ((pressed >= 2 || zoom > 1.01f) && !event.changes.any { it.isConsumed }) {
                                             val z = event.calculateZoom()
                                             val pan = event.calculatePan()
                                             var nz = zoom
@@ -1984,10 +2047,7 @@ private fun PcPreviewDialog(
                                 }
                             }
                     ) {
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = "가격표 미리보기",
-                            contentScale = ContentScale.FillBounds,
+                        Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {
@@ -1997,18 +2057,118 @@ private fun PcPreviewDialog(
                                     translationY = panY
                                 }
                                 .onSizeChanged { imgSize = it }
-                                .pointerInput(page, imgSize) {
-                                    detectTapGestures { off ->
-                                        if (imgSize.width > 0) {
-                                            val mmX = off.x / imgSize.width * 210f
-                                            val mmY = off.y / imgSize.height * 297f
-                                            val col = Math.floor(((mmX - 15.5f) / 43.75f).toDouble()).toInt()
-                                            val row = Math.floor(((mmY - 29f) / 29.3f).toDouble()).toInt()
-                                            if (col in 0..3 && row in 0..7) onCellTap(page, row * 4 + col)
+                                .pointerInput(page, itemCells) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        var up: androidx.compose.ui.input.pointer.PointerInputChange? = null
+                                        var longPressed = false
+                                        try {
+                                            withTimeout(viewConfiguration.longPressTimeoutMillis) {
+                                                up = waitForUpOrCancellation()
+                                            }
+                                        } catch (_: PointerEventTimeoutCancellationException) {
+                                            longPressed = true
+                                        }
+                                        if (longPressed) {
+                                            val c0 = cellAt(down.position)
+                                            if (c0 != null && itemCells.contains(c0)) {
+                                                selecting = true
+                                                addCell(c0)
+                                                down.consume()
+                                                // 누른 채 끌면 지나간 칸이 모두 선택됨 (화면 위·아래 끝으로 가면 자동으로 스크롤)
+                                                val bw = boxSize.width.toFloat()
+                                                val bh = boxSize.height.toFloat()
+                                                fun toOuter(q: androidx.compose.ui.geometry.Offset) = androidx.compose.ui.geometry.Offset(
+                                                    bw / 2f + (q.x - bw / 2f) * zoom + panX,
+                                                    bh / 2f + (q.y - bh / 2f) * zoom + panY
+                                                )
+                                                fun toInner(o: androidx.compose.ui.geometry.Offset) = androidx.compose.ui.geometry.Offset(
+                                                    bw / 2f + (o.x - panX - bw / 2f) / zoom,
+                                                    bh / 2f + (o.y - panY - bh / 2f) / zoom
+                                                )
+                                                val o0 = toOuter(down.position)
+                                                var fingerX = o0.x
+                                                var fingerY = o0.y - scrollState.value   // 화면(보이는 영역) 기준 높이
+                                                var prevInner = down.position
+                                                var lastScrollMs = 0L
+                                                while (true) {
+                                                    val ev = withTimeoutOrNull(40L) { awaitPointerEvent() }
+                                                    if (ev != null) {
+                                                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                                        if (!ch.pressed) break
+                                                        if (ch.positionChanged()) {
+                                                            val o = toOuter(ch.position)
+                                                            fingerX = o.x
+                                                            fingerY = o.y - scrollState.value
+                                                            ch.consume()
+                                                        }
+                                                    }
+                                                    val nowMs = System.currentTimeMillis()
+                                                    val margin = 110f
+                                                    val dy = if (fingerY > viewH - margin) 26f else if (fingerY < margin) -26f else 0f
+                                                    if (dy != 0f && nowMs - lastScrollMs >= 16L) {
+                                                        lastScrollMs = nowMs
+                                                        dragScope.launch { scrollState.scrollBy(dy) }
+                                                    }
+                                                    val inner = toInner(androidx.compose.ui.geometry.Offset(fingerX, fingerY + scrollState.value))
+                                                    // 손가락이 빨리 지나가도 중간 칸이 빠지지 않게 사이 지점도 확인
+                                                    val dist = Math.hypot((inner.x - prevInner.x).toDouble(), (inner.y - prevInner.y).toDouble()).toFloat()
+                                                    val stepPx = Math.max(8f, imgSize.height / 297f * 29.3f / 3f)
+                                                    val n = Math.ceil((dist / stepPx).toDouble()).toInt().coerceIn(1, 60)
+                                                    for (k in 1..n) {
+                                                        val t = k / n.toFloat()
+                                                        val pt = androidx.compose.ui.geometry.Offset(
+                                                            prevInner.x + (inner.x - prevInner.x) * t,
+                                                            prevInner.y + (inner.y - prevInner.y) * t
+                                                        )
+                                                        cellAt(pt)?.let { addCell(it) }
+                                                    }
+                                                    prevInner = inner
+                                                }
+                                            }
+                                        } else {
+                                            val u = up
+                                            if (u != null) {
+                                                u.consume()
+                                                val c = cellAt(u.position)
+                                                if (c != null) {
+                                                    if (selecting) toggleCell(c) else onCellTap(page, c)
+                                                }
+                                            }
                                         }
                                     }
                                 }
-                        )
+                        ) {
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = "가격표 미리보기",
+                                contentScale = ContentScale.FillBounds,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            // 선택된 칸을 빨갛게 표시
+                            androidx.compose.foundation.Canvas(modifier = Modifier.fillMaxSize()) {
+                                for (key in selected) {
+                                    if (key.first != page) continue
+                                    val col = key.second % 4
+                                    val row = key.second / 4
+                                    val x = (15.5f + col * 43.75f) / 210f * size.width
+                                    val y = (29f + row * 29.3f) / 297f * size.height
+                                    val w = 43.75f / 210f * size.width
+                                    val h = 29.3f / 297f * size.height
+                                    drawRect(
+                                        color = Color(0x66E53935),
+                                        topLeft = androidx.compose.ui.geometry.Offset(x, y),
+                                        size = androidx.compose.ui.geometry.Size(w, h)
+                                    )
+                                    drawRect(
+                                        color = Color(0xFFE53935),
+                                        topLeft = androidx.compose.ui.geometry.Offset(x, y),
+                                        size = androidx.compose.ui.geometry.Size(w, h),
+                                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3f)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2146,7 +2306,8 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
     }
 
     fun handleFrame(vt: MlText) {
-        if (showPageFull || editRequest != null) return
+        // 미리보기·위치보정 창이 떠 있는 동안에는 뒤의 카메라가 태그를 읽지 않는다
+        if (showPageFull || editRequest != null || showPreview || showCalib) return
         val now = System.currentTimeMillis()
         val st = engine
         val plain = vt.text.replace(" ", "").replace("\u00A0", "")
@@ -2891,6 +3052,12 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
             adj = adj,
             onCellTap = { p, c -> cellAction = Pair(p, c) },
             onRange = { showRange = true },
+            onDeleteCells = { cells ->
+                val idx = HashSet<Int>()
+                placed.forEachIndexed { i, pl -> if (cells.contains(Pair(pl.page, pl.cell))) idx.add(i) }
+                if (idx.isNotEmpty()) commitItems(items.filterIndexed { i, _ -> !idx.contains(i) })
+            },
+            onClearAll = { confirmClear = true },
             onDismiss = { showPreview = false }
         )
     }
