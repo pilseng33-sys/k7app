@@ -1932,6 +1932,9 @@ fun SmartBarcodeApp(
     val context = LocalContext.current
     val storePrefs = remember { StorePrefs(context) }
 
+    // 새 버전이 있으면 안내창을 띄움 (version.json 확인)
+    AppUpdateGate()
+
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {}
