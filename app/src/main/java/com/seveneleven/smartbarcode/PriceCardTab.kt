@@ -287,7 +287,7 @@ private class PcStore(context: Context) {
     }
 
     // 반쪽 용지: 0 = 전체(32칸), 1 = 상단 반쪽(1~4줄), 2 = 하단 반쪽(5~8줄)
-    fun loadHalf(): Int = prefs.getInt("half", 0).coerceIn(0, 2)
+    fun loadHalf(): Int = if (PC_HALF_ENABLED) prefs.getInt("half", 0).coerceIn(0, 2) else 0
 
     fun saveHalf(h: Int) {
         prefs.edit().putInt("half", h).apply()
@@ -353,6 +353,9 @@ private class PcStore(context: Context) {
 // ---------------------------------------------------------------------
 //  칸 배치 / 바코드 계산
 // ---------------------------------------------------------------------
+// 반쪽 인쇄는 테스트 중이라 일단 막아 둔다. 다시 열려면 true 로 바꾼다.
+private const val PC_HALF_ENABLED = false
+
 // 반쪽 용지일 때 쓰지 않는 반대쪽 16칸
 private fun pcHalfBlocked(half: Int): Set<Int> = when (half) {
     1 -> (16 until PC_CELLS_PER_PAGE).toSet()
@@ -2137,8 +2140,18 @@ private fun PcPreviewDialog(
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                     PcSmallButton("전체 용지", Modifier.weight(1f), filled = half == 0) { onHalf(0) }
-                    PcSmallButton("상단 반쪽", Modifier.weight(1f), filled = half == 1) { onHalf(1) }
-                    PcSmallButton("하단 반쪽", Modifier.weight(1f), filled = half == 2) { onHalf(2) }
+                    for (hv in 1..2) {
+                        Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                            PcSmallButton(
+                                if (hv == 1) "상단 반쪽" else "하단 반쪽",
+                                Modifier.fillMaxWidth().alpha(if (PC_HALF_ENABLED) 1f else 0.45f),
+                                filled = PC_HALF_ENABLED && half == hv
+                            ) { if (PC_HALF_ENABLED) onHalf(hv) }
+                            if (!PC_HALF_ENABLED) {
+                                Text("(개발중)", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = PcTextSub)
+                            }
+                        }
+                    }
                 }
                 if (half != 0) {
                     Surface(
