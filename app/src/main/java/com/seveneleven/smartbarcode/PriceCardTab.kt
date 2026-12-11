@@ -77,6 +77,8 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -284,6 +286,13 @@ private class PcStore(context: Context) {
         prefs.edit().putString("skip", set.sorted().joinToString(",")).apply()
     }
 
+    // 반쪽 용지: 0 = 전체(32칸), 1 = 상단 반쪽(1~4줄), 2 = 하단 반쪽(5~8줄)
+    fun loadHalf(): Int = prefs.getInt("half", 0).coerceIn(0, 2)
+
+    fun saveHalf(h: Int) {
+        prefs.edit().putInt("half", h).apply()
+    }
+
     fun loadPages(): Int = prefs.getInt("pages", 1).coerceAtLeast(1)
 
     fun savePages(n: Int) {
@@ -344,6 +353,13 @@ private class PcStore(context: Context) {
 // ---------------------------------------------------------------------
 //  칸 배치 / 바코드 계산
 // ---------------------------------------------------------------------
+// 반쪽 용지일 때 쓰지 않는 반대쪽 16칸
+private fun pcHalfBlocked(half: Int): Set<Int> = when (half) {
+    1 -> (16 until PC_CELLS_PER_PAGE).toSet()
+    2 -> (0 until 16).toSet()
+    else -> emptySet()
+}
+
 private fun pcCapacity(pages: Int, skipped: Set<Int>): Int = pages * PC_CELLS_PER_PAGE - skipped.size
 
 private fun pcPlace(items: List<PriceCardItem>, skipped: Set<Int>, pages: Int): List<PcPlacement> {
@@ -1106,10 +1122,16 @@ private class PcRenderer(context: Context) {
         return bmp
     }
 
-    fun renderPreview(cells: List<PcPlacement>, dx: Float, dy: Float, adj: List<Float> = PC_ZERO_ADJ): Bitmap {
+    // viewTop·viewH: 보여 줄 세로 구간(mm). 반쪽 용지는 4줄 부분만 잘라서 보여 준다 (전체는 0 ~ 297)
+    fun renderPreview(
+        cells: List<PcPlacement>, dx: Float, dy: Float, adj: List<Float> = PC_ZERO_ADJ,
+        viewTop: Float = 0f, viewH: Float = 297f
+    ): Bitmap {
         val unit = 6f   // 확대해도 선명하도록 해상도를 높임
-        val bmp = Bitmap.createBitmap((210f * unit).toInt(), (297f * unit).toInt(), Bitmap.Config.ARGB_8888)
-        drawPage(Canvas(bmp), unit, cells, dx, dy, true, adj)
+        val bmp = Bitmap.createBitmap((210f * unit).toInt(), (viewH * unit).toInt(), Bitmap.Config.ARGB_8888)
+        val cv = Canvas(bmp)
+        cv.translate(0f, -viewTop * unit)
+        drawPage(cv, unit, cells, dx, dy, true, adj)
         return bmp
     }
 
@@ -1204,6 +1226,9 @@ private class PcScanState {
     @Volatile var motionMs = 0L      // 마지막으로 화면이 흔들린(흐려진) 시각
     var verifyCode = ""   // 가격표 수정 중 상품조회 화면과 바코드 일치 여부를 확인할 바코드
     var rescanCode = ""   // 인쇄 용지를 다시 읽어 덮어쓸 바코드
+    @Volatile var fixSeenMs = 0L      // 연속 수정 모드: 상품조회 화면이 마지막으로 보인 시각
+    @Volatile var fixRemindMs = 0L    // 연속 수정 모드: "상품조회 화면을 비춰주세요" 안내를 마지막으로 한 시각
+    @Volatile var fixMismatchMs = 0L  // 연속 수정 모드: "바코드가 일치하지 않습니다" 안내를 마지막으로 한 시각
     var scannerCode = ""
     var scannerMs = 0L
     var cand = ""
@@ -1342,6 +1367,7 @@ private object PcCropHolder {
     @Volatile var w = 0
     @Volatile var h = 0
     @Volatile var bmp: Bitmap? = null
+    @Volatile var gapMs = 100L   // 프레임 분석 간격 (연속 수정 모드에서는 짧게)
 }
 
 private fun pcCodeFromTag(raw: String): String {
@@ -1428,7 +1454,7 @@ private fun PcCameraView(
                             .build()
                         analysis.setAnalyzer(executor) { imageProxy: ImageProxy ->
                             val now = System.currentTimeMillis()
-                            if (now - lastMs[0] < 100L) {
+                            if (now - lastMs[0] < PcCropHolder.gapMs) {
                                 imageProxy.close()
                                 return@setAnalyzer
                             }
@@ -1714,6 +1740,124 @@ private fun PcBarcodeDialog(
     }
 }
 
+// 오입력 연속 수정 화면: 위쪽은 카메라, 아래는 맨 위 상품(상품명+바코드) 1개와 대기 중인 상품명들
+// 맨 위 상품이 수정되어 사라지면 아래 상품이 위로 올라온다. 두 번째 상품은 흐릿하게 살짝만 보인다.
+@Composable
+private fun PcFixModeScreen(
+    renderer: PcRenderer,
+    list: List<PriceCardItem>,
+    cameraOk: Boolean,
+    camera: @Composable () -> Unit,
+    onAskCamera: () -> Unit,
+    onSkip: () -> Unit,
+    onClose: () -> Unit
+) {
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false)
+    ) {
+        Surface(color = Color.White, modifier = Modifier.fillMaxSize()) {
+            Column(modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        "오입력 수정 · 남은 ${list.size}개",
+                        fontSize = 14.sp, fontWeight = FontWeight.Black, color = PcTextDark,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (!cameraOk) PcSmallButton("권한 허용", Modifier.width(80.dp)) { onAskCamera() }
+                    PcSmallButton("닫기", Modifier.width(60.dp), filled = false) { onClose() }
+                }
+                camera()
+                // 맨 위 상품이 바뀔 때마다 목록이 아래에서 통통 튀며 올라온다
+                val rise = remember { androidx.compose.animation.core.Animatable(1f) }
+                val topCode = list.firstOrNull()?.barcode ?: ""
+                LaunchedEffect(topCode) {
+                    rise.snapTo(1f)
+                    rise.animateTo(
+                        0f,
+                        androidx.compose.animation.core.spring(
+                            dampingRatio = androidx.compose.animation.core.Spring.DampingRatioMediumBouncy,
+                            stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow
+                        )
+                    )
+                }
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .graphicsLayer { translationY = rise.value * 70.dp.toPx() },
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    itemsIndexed(list, key = { _, it -> it.barcode }) { i, item ->
+                        if (i == 0) {
+                            val bmp = remember(item.barcode) { renderer.renderBarcodeBitmap(item.barcode) }
+                            Column(
+                                modifier = Modifier
+                                                                        .fillMaxWidth()
+                                    .background(Color(0x2200C853), RoundedCornerShape(10.dp))
+                                    .border(1.5.dp, PcGreen, RoundedCornerShape(10.dp))
+                                    .padding(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        "1",
+                                        fontSize = 16.sp, fontWeight = FontWeight.Black, color = PcGreenDark,
+                                        modifier = Modifier.width(30.dp), textAlign = TextAlign.Center
+                                    )
+                                    Text(
+                                        pcJoin(item.name, item.volume),
+                                        fontSize = 12.sp, fontWeight = FontWeight.Bold, color = PcTextDark,
+                                        maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = "바코드",
+                                    contentScale = ContentScale.FillWidth,
+                                    modifier = Modifier
+                                        .fillMaxWidth(0.55f)
+                                        .align(Alignment.CenterHorizontally)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .border(1.dp, PcBorderMint, RoundedCornerShape(6.dp))
+                                )
+                            }
+                        } else {
+                            // 대기 중인 상품: 두 번째는 흐릿하게, 그 아래는 연하게
+                            val second = i == 1
+                            Row(
+                                modifier = Modifier
+                                                                        .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                    .alpha(if (second) 0.5f else 0.4f)
+                                    .blur(if (second) 3.dp else 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "${i + 1}",
+                                    fontSize = 14.sp, fontWeight = FontWeight.Black, color = PcTextSub,
+                                    modifier = Modifier.width(34.dp), textAlign = TextAlign.Center
+                                )
+                                Text(
+                                    pcJoin(item.name, item.volume),
+                                    fontSize = 13.sp, fontWeight = FontWeight.Bold, color = PcTextDark,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // 위치 보정 창 (0.1mm 단위): 전체 / 세로 8칸 각각 / 가로 4칸 각각
 @Composable
 private fun PcCalibDialog(
@@ -1892,6 +2036,8 @@ private fun PcPreviewDialog(
     dx: Float,
     dy: Float,
     adj: List<Float>,
+    half: Int,
+    onHalf: (Int) -> Unit,
     onCellTap: (Int, Int) -> Unit,
     onRange: () -> Unit,
     onDeleteCells: (Set<Pair<Int, Int>>) -> Unit,
@@ -1900,8 +2046,11 @@ private fun PcPreviewDialog(
 ) {
     var page by remember { mutableIntStateOf(0) }
     if (page >= pages) page = pages - 1
-    val bmp = remember(placements, page, dx, dy, adj) {
-        renderer.renderPreview(placements.filter { it.page == page }, dx, dy, adj)
+    // 반쪽 용지는 1페이지에서 해당하는 4줄만 보여 준다 (위쪽 흰 여백 없이)
+    val vTop = if (page == 0 && half == 1) 27f else if (page == 0 && half == 2) 144.2f else 0f
+    val vH = if (page == 0 && half != 0) 122f else 297f
+    val bmp = remember(placements, page, dx, dy, adj, half) {
+        renderer.renderPreview(placements.filter { it.page == page }, dx, dy, adj, vTop, vH)
     }
     var imgSize by remember { mutableStateOf(IntSize.Zero) }
     // 두 손가락 확대/축소 (1배~5배). 확대 중에는 한 손가락으로 끌어서 이동
@@ -1928,7 +2077,7 @@ private fun PcPreviewDialog(
     fun cellAt(off: androidx.compose.ui.geometry.Offset): Int? {
         if (imgSize.width <= 0 || imgSize.height <= 0) return null
         val mmX = off.x / imgSize.width * 210f
-        val mmY = off.y / imgSize.height * 297f
+        val mmY = off.y / imgSize.height * vH + vTop
         val col = Math.floor(((mmX - 15.5f) / 43.75f).toDouble()).toInt()
         val row = Math.floor(((mmY - 29f) / 29.3f).toDouble()).toInt()
         return if (col in 0..3 && row in 0..7) row * 4 + col else null
@@ -1986,7 +2135,28 @@ private fun PcPreviewDialog(
                     "칸 번호와 초록 띠는 화면 안내용이며 인쇄되지 않습니다.\n칸을 누르면 수정·삭제·'사용한 칸' 표시를 할 수 있습니다.\n가격표가 있는 칸을 꾹 누르면 선택 모드가 켜지고, 누른 채 끌거나 다른 칸을 눌러 여러 개를 골라 한 번에 삭제할 수 있습니다.\n두 손가락으로 벌리면 확대되고, 확대 중에는 한 손가락으로 끌어 이동합니다. ([1배]를 누르면 원래대로)",
                     fontSize = 10.sp, color = PcTextSub
                 )
-                PcSmallButton("1페이지 칸 범위로 사용한 칸 표시 (예: 1~5번)", Modifier.fillMaxWidth(), filled = false) { onRange() }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    PcSmallButton("전체 용지", Modifier.weight(1f), filled = half == 0) { onHalf(0) }
+                    PcSmallButton("상단 반쪽", Modifier.weight(1f), filled = half == 1) { onHalf(1) }
+                    PcSmallButton("하단 반쪽", Modifier.weight(1f), filled = half == 2) { onHalf(2) }
+                }
+                if (half != 0) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color(0xFFFFEBEE),
+                        border = BorderStroke(1.dp, Color(0xFFE53935)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            "⚠ 반쪽 인쇄 기능은 페이지 넘김 기능이 없으니, 칸을 모두 채우면 PDF로 저장 후 다음 사용하실 페이지를 선택하시기 바랍니다.",
+                            fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFFB71C1C),
+                            modifier = Modifier.padding(8.dp)
+                        )
+                    }
+                }
+                if (half == 0) {
+                    PcSmallButton("1페이지 칸 범위로 사용한 칸 표시 (예: 1~5번)", Modifier.fillMaxWidth(), filled = false) { onRange() }
+                }
                 if (selecting) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         PcSmallButton("선택 취소", Modifier.weight(1f), filled = false) {
@@ -2002,7 +2172,7 @@ private fun PcPreviewDialog(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .aspectRatio(210f / 297f)
+                            .aspectRatio(210f / vH)
                             .clip(RectangleShape)
                             .onSizeChanged { boxSize = it }
                             .pointerInput(Unit) {
@@ -2113,7 +2283,7 @@ private fun PcPreviewDialog(
                                                     val inner = toInner(androidx.compose.ui.geometry.Offset(fingerX, fingerY + scrollState.value))
                                                     // 손가락이 빨리 지나가도 중간 칸이 빠지지 않게 사이 지점도 확인
                                                     val dist = Math.hypot((inner.x - prevInner.x).toDouble(), (inner.y - prevInner.y).toDouble()).toFloat()
-                                                    val stepPx = Math.max(8f, imgSize.height / 297f * 29.3f / 3f)
+                                                    val stepPx = Math.max(8f, imgSize.height / vH * 29.3f / 3f)
                                                     val n = Math.ceil((dist / stepPx).toDouble()).toInt().coerceIn(1, 60)
                                                     for (k in 1..n) {
                                                         val t = k / n.toFloat()
@@ -2152,9 +2322,9 @@ private fun PcPreviewDialog(
                                     val col = key.second % 4
                                     val row = key.second / 4
                                     val x = (15.5f + col * 43.75f) / 210f * size.width
-                                    val y = (29f + row * 29.3f) / 297f * size.height
+                                    val y = (29f + row * 29.3f - vTop) / vH * size.height
                                     val w = 43.75f / 210f * size.width
-                                    val h = 29.3f / 297f * size.height
+                                    val h = 29.3f / vH * size.height
                                     drawRect(
                                         color = Color(0x66E53935),
                                         topLeft = androidx.compose.ui.geometry.Offset(x, y),
@@ -2187,12 +2357,13 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
 
     var items by remember { mutableStateOf(store.loadItems()) }
     var skipped by remember { mutableStateOf(store.loadSkipped()) }
+    var half by remember { mutableStateOf(store.loadHalf()) }   // 0 전체, 1 상단 반쪽, 2 하단 반쪽
     var pages by remember {
         mutableIntStateOf(
             run {
                 var p = store.loadPages()
                 val loaded = store.loadItems().size
-                val sk = store.loadSkipped()
+                val sk = store.loadSkipped() + pcHalfBlocked(store.loadHalf())
                 while (pcCapacity(p, sk) < loaded) p++
                 p
             }
@@ -2218,6 +2389,9 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
     var lastCount by remember { mutableStateOf(-1) }
     var suspectOpen by remember { mutableStateOf(false) }   // 오입력 의심 목록 창
     var fixQueue by remember { mutableStateOf(false) }      // 의심 목록에서 하나씩 고치는 중
+    var fixMode by remember { mutableStateOf(false) }       // 오입력 연속 수정 모드 (세로 목록 + 뒤에서 상품조회 화면 스캔)
+    var fixTotal by remember { mutableStateOf(0) }          // 이번 연속 수정에서 고칠 전체 수량
+    var fixOrder by remember { mutableStateOf<List<String>>(emptyList()) }   // 수정할 바코드 순서 (맨 위가 지금 수정할 상품)
     var uncertain by remember { mutableStateOf<PcPartial?>(null) }
 
     var toastText by remember { mutableStateOf("") }
@@ -2239,9 +2413,10 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
         }
     }
 
-    val placements = remember(items, skipped, pages) { pcPlace(items, skipped, pages) }
+    val halfBlocked = pcHalfBlocked(half)
+    val placements = remember(items, skipped, pages, half) { pcPlace(items, skipped + halfBlocked, pages) }
     val placed = remember(placements) { placements.filter { it.item != null } }
-    val capacity = pcCapacity(pages, skipped)
+    val capacity = pcCapacity(pages, skipped + halfBlocked)
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -2266,7 +2441,8 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
         commitItems(next)
         if (next.size >= capacity) {
             showPageFull = true
-            speak("${pages}페이지의 가격표 칸을 모두 채웠습니다. 다음 페이지를 추가할까요?")
+            if (half != 0) speak("반쪽 용지의 가격표 칸을 모두 채웠습니다. PDF로 저장해 주세요.")
+            else speak("${pages}페이지의 가격표 칸을 모두 채웠습니다. 다음 페이지를 추가할까요?")
         }
         return 0
     }
@@ -2296,8 +2472,50 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
         speak("화면을 다시 스캔해주세요.")
     }
 
+    // 오입력 연속 수정 모드 시작: 의심 상품을 세로로 쭉 보여 주고, 상품조회 화면을 비추면 맨 위 상품부터 차례로 수정된다
+    fun startFixMode() {
+        val order = items.filter { pcMark(it) == 1 }.map { it.barcode }
+        if (order.isEmpty()) {
+            showToast("수정할 오입력 상품이 없습니다.")
+            return
+        }
+        fixOrder = order
+        fixTotal = order.size
+        fixMode = true
+        fixQueue = false
+        suspectOpen = false
+        barcodeView = null
+        if (!hasCameraPermission) permissionLauncher.launch(Manifest.permission.CAMERA)
+        scanOn = true
+        engine.resetAll()
+        engine.verifyCode = order.first()
+        engine.fixSeenMs = System.currentTimeMillis()
+        engine.fixRemindMs = 0L
+        engine.fixMismatchMs = 0L
+        speak("상품조회 화면을 열고 바코드를 스캔해주세요.")
+    }
+
+    fun closeFixMode() {
+        fixMode = false
+        fixOrder = emptyList()
+        engine.verifyCode = ""
+        engine.resetAll()
+    }
+
     // 의심 목록에서 고치던 중 상품조회 화면으로 수정이 끝나면 → 목록 창으로 돌아가고, 고친 상품은 목록에서 빠진다
     fun afterFixed(code: String) {
+        if (fixMode) {
+            val rest = fixOrder.filter { it != code }
+            fixOrder = rest
+            engine.fixSeenMs = System.currentTimeMillis()
+            if (rest.isEmpty()) {
+                fixMode = false
+                engine.verifyCode = ""
+                showToast("오입력 상품 ${fixTotal}개를 수정했습니다.")
+                try { soundHelper.speak("오입력 상품 ${fixTotal}개를 수정했습니다.", interrupt = false) } catch (_: Exception) {}
+            }
+            return
+        }
         if (!fixQueue) return
         fixQueue = false
         val remain = items.count { it.barcode != code && pcMark(it) == 1 }
@@ -2312,15 +2530,27 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
         val st = engine
         val plain = vt.text.replace(" ", "").replace("\u00A0", "")
 
+        // 오입력 연속 수정 모드: 상품조회 화면이 한동안 안 보이면 비춰 달라고 안내
+        if (fixMode) {
+            val seenInquiry = plain.contains("운영재고") || plain.contains("매가") || plain.contains("상품조회")
+            if (seenInquiry) {
+                st.fixSeenMs = now
+            } else if (now - st.fixSeenMs > 6000L && now - st.fixRemindMs > 10000L) {
+                st.fixRemindMs = now
+                showToast("상품조회 화면을 비춰주세요.")
+                speak("상품조회 화면을 비춰주세요.")
+            }
+        }
+
         // 화면 전환 중 엉뚱한 바코드가 읽히는 것을 막는다
         //  - 상품이 담기거나 목록이 바뀐 직후 1.2초
         //  - 카메라가 흔들려 흐려진 프레임이 있었던 직후 0.5초
         val sig = items.hashCode()
         if (sig != st.itemsSig) {
-            if (st.itemsSig != Int.MIN_VALUE) st.settleUntil = now + 1200L
+            if (st.itemsSig != Int.MIN_VALUE) st.settleUntil = now + (if (fixMode) 300L else 1200L)
             st.itemsSig = sig
         }
-        if (now < st.settleUntil || now - st.motionMs < 300L) {
+        if (now < st.settleUntil || now - st.motionMs < (if (fixMode) 120L else 300L)) {
             st.scannerCode = ""
             st.cand = ""
             st.candCount = 0
@@ -2338,6 +2568,12 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
         val textCode = pcPickCodeFromText(plain)
         val scanCode = if (st.scannerCode.isNotEmpty() && now - st.scannerMs < 800L) st.scannerCode else ""
         val inquiryWords = plain.contains("운영재고") || plain.contains("매가") || plain.contains("상품조회")
+        // 연속 수정 모드에서는 상품조회 화면만 읽는다 (인쇄 용지·제품 바코드는 무시)
+        if (fixMode && !inquiryWords) {
+            st.cand = ""
+            st.candCount = 0
+            return
+        }
         var labelCode = if (scanCode.isNotEmpty()) scanCode else textCode
         // 초록 띠 프라이스 가격표 / 바코드 인쇄 용지: 가격 줄(₩1,600)이 보이면 가격표로 취급
         val priceLineSeen = vt.textBlocks.flatMap { it.lines }.any { ln ->
@@ -2475,8 +2711,30 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
             }
             if (code == st.cand) st.candCount += 1 else st.resetCandidate(code)
 
+            // 연속 수정 모드: 화면의 바코드가 맨 위 상품과 다르면 안내만 하고 스캔은 계속 켜 둔다
+            if (fixMode && inquiryWords && st.candCount >= 2) {
+                val expected = fixOrder.firstOrNull() ?: ""
+                if (expected.isNotEmpty() && code != expected) {
+                    st.blocked = code
+                    st.blockedSeenMs = now
+                    st.resetCandidate("")
+                    st.candCount = 0
+                    if (now - st.fixMismatchMs > 3000L) {
+                        st.fixMismatchMs = now
+                        st.fixSeenMs = now
+                        try {
+                            PleasantTonePlayer.vibrateNow(context)
+                            PleasantTonePlayer.playSoftAlert()
+                        } catch (_: Exception) {
+                        }
+                        showToast("바코드가 일치하지 않습니다. 화면의 바코드를 스캔해주세요.")
+                        speak("바코드가 일치하지 않습니다. 화면의 바코드를 스캔해주세요.")
+                    }
+                    return
+                }
+            }
             // 상품조회 화면의 바코드가 수정 중이던 가격표와 다르면: 안내 후 수정 때 보던 바코드 화면으로 돌아간다
-            if (inquiryWords && st.verifyCode.isNotEmpty() && code.isNotEmpty() && code != st.verifyCode && st.candCount >= 3) {
+            if (!fixMode && inquiryWords && st.verifyCode.isNotEmpty() && code.isNotEmpty() && code != st.verifyCode && st.candCount >= 3) {
                 val vc = st.verifyCode
                 st.verifyCode = ""
                 st.resetAll()
@@ -2491,7 +2749,7 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
                 speak("바코드가 일치하지 않습니다. 바코드를 다시 스캔해 주세요.")
                 return
             }
-            if (st.candCount >= (if (inquiryWords) 2 else 3)) {
+            if (st.candCount >= (if (fixMode) 1 else if (inquiryWords) 2 else 3)) {
                 val idx = items.indexOfFirst { it.barcode == code }
                 val existing = if (idx >= 0) items[idx] else null
                 val verifying = inquiryWords && st.verifyCode.isNotEmpty() && st.verifyCode == code
@@ -2600,7 +2858,7 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
                             commitItems(items.mapIndexed { i, old -> if (i == idx) updated else old })
                             try { PleasantTonePlayer.playScanChime() } catch (_: Exception) {}
                             showToast("수정완료: ${updated.name}${updated.volume} ₩${pcFormatWon(updated.priceWon)}")
-                            speak(if (verifying) "바코드가 일치합니다. 수정되었습니다." else "수정완료")
+                            speak(if (fixMode) "완료" else if (verifying) "바코드가 일치합니다. 수정되었습니다." else "수정완료")
                             store.remember(code, updated.name, updated.volume); memory = store.loadMemory()
                             afterFixed(code)
                         } else {
@@ -2611,7 +2869,7 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
                             commitItems(items.mapIndexed { i, old -> if (i == idx) updated else old })
                             try { PleasantTonePlayer.playScanChime() } catch (_: Exception) {}
                             showToast((if (toFixed) "수정완료" else "상품조회 화면 기준으로 변경") + ": ${changed.joinToString("·")} → ${updated.name}${updated.volume} ₩${pcFormatWon(updated.priceWon)}")
-                            speak(if (verifying) "바코드가 일치합니다. 수정되었습니다." else if (toFixed) "수정완료" else "상품조회 화면 기준으로 정보를 변경했습니다.")
+                            speak(if (fixMode) "완료" else if (verifying) "바코드가 일치합니다. 수정되었습니다." else if (toFixed) "수정완료" else "상품조회 화면 기준으로 정보를 변경했습니다.")
                             if (toFixed) { store.remember(code, updated.name, updated.volume); memory = store.loadMemory(); afterFixed(code) }
                         }
                         return
@@ -2773,7 +3031,7 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
                     .border(3.dp, PcGreen, RoundedCornerShape(14.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                if (scanOn && hasCameraPermission) {
+                if (scanOn && hasCameraPermission && !fixMode) {
                     PcCameraView(onText = onTextCallback, onBarcode = onBarcodeCallback, onMotion = { engine.motionMs = System.currentTimeMillis() })
                     androidx.compose.foundation.Canvas(modifier = Modifier.fillMaxSize()) {
                         val l = size.width * PC_GUIDE_LEFT
@@ -2841,13 +3099,13 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
-                    "담은 가격표 ${items.size} / ${capacity}칸 · ${pages}페이지",
+                    "담은 가격표 ${items.size} / ${capacity}칸 · ${pages}페이지" + (if (half == 1) " · 상단 반쪽" else if (half == 2) " · 하단 반쪽" else ""),
                     fontSize = 12.sp, fontWeight = FontWeight.Black, color = PcTextDark,
                     modifier = Modifier.weight(1f)
                 )
                 val suspectCount = items.count { pcMark(it) == 1 }
                 if (suspectCount > 0) {
-                    PcSmallButton("의심 $suspectCount", Modifier.width(74.dp), filled = false) { suspectOpen = true }
+                    PcSmallButton("의심 $suspectCount", Modifier.width(74.dp), filled = false) { startFixMode() }
                 }
                 PcSmallButton("미리보기", Modifier.width(74.dp)) { showPreview = true }
                 PcSmallButton("직접 입력", Modifier.width(74.dp), filled = false) {
@@ -3050,6 +3308,19 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
             dx = dx,
             dy = dy,
             adj = adj,
+            half = half,
+            onHalf = { h ->
+                if (h != half) {
+                    val cap = pcCapacity(pages, skipped + pcHalfBlocked(h))
+                    if (items.size > cap) {
+                        showToast("담은 가격표가 ${items.size}개라 ${if (h == 0) "전체" else "반쪽"} 용지(${cap}칸)에 다 들어가지 않습니다. 먼저 목록을 줄여 주세요.")
+                    } else {
+                        half = h
+                        store.saveHalf(h)
+                        showToast(when (h) { 1 -> "상단 반쪽(1~4줄) 용지로 바꿨습니다."; 2 -> "하단 반쪽(5~8줄) 용지로 바꿨습니다."; else -> "전체 용지로 바꿨습니다." })
+                    }
+                }
+            },
             onCellTap = { p, c -> cellAction = Pair(p, c) },
             onRange = { showRange = true },
             onDeleteCells = { cells ->
@@ -3073,7 +3344,7 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
                 val removeIdx = HashSet<Int>()
                 placed.forEachIndexed { i, pl -> if (pl.page == 0 && newly.contains(pl.cell)) removeIdx.add(i) }
                 val remain = items.filterIndexed { i, _ -> !removeIdx.contains(i) }
-                if (remain.size > pcCapacity(pages, next)) {
+                if (remain.size > pcCapacity(pages, next + halfBlocked)) {
                     showToast("이미 담은 가격표가 많아 표시할 수 없습니다. 먼저 목록을 줄이거나 페이지를 추가하세요.")
                     false
                 } else {
@@ -3114,7 +3385,7 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
                 )
                 PcSmallButton(if (isBlocked) "사용한 칸 표시 해제" else "사용한 칸으로 표시", Modifier.fillMaxWidth()) {
                     val next = if (isBlocked) skipped - ca.second else skipped + ca.second
-                    if (items.size > pcCapacity(pages, next)) {
+                    if (items.size > pcCapacity(pages, next + halfBlocked)) {
                         showToast("이미 담은 가격표가 많아 표시할 수 없습니다. 먼저 목록을 줄이거나 페이지를 추가하세요.")
                     } else {
                         skipped = next
@@ -3192,6 +3463,84 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
                     PcSmallButton("닫기", Modifier.weight(1f), filled = false) { editConfirm = null }
                 }
             }
+        }
+    }
+
+    // 연속 수정 모드: 맨 위 상품의 바코드를 기준으로 상품조회 화면과 비교
+    val fixTop = fixOrder.firstOrNull()
+    LaunchedEffect(fixMode) {
+        PcCropHolder.gapMs = if (fixMode) 30L else 100L
+    }
+    DisposableEffect(Unit) {
+        onDispose { PcCropHolder.gapMs = 100L }
+    }
+    LaunchedEffect(fixMode, fixTop) {
+        if (fixMode) engine.verifyCode = fixTop ?: ""
+    }
+    if (fixMode) {
+        val fixList = fixOrder.mapNotNull { c -> items.firstOrNull { it.barcode == c } }
+        if (fixList.isEmpty()) {
+            closeFixMode()
+        } else {
+            PcFixModeScreen(
+                renderer = renderer,
+                list = fixList,
+                cameraOk = hasCameraPermission,
+                camera = {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(210.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(PcTextDark)
+                            .border(3.dp, PcGreen, RoundedCornerShape(14.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (hasCameraPermission) {
+                            PcCameraView(onText = onTextCallback, onBarcode = onBarcodeCallback, onMotion = { engine.motionMs = System.currentTimeMillis() })
+                            androidx.compose.foundation.Canvas(modifier = Modifier.fillMaxSize()) {
+                                val l = size.width * PC_GUIDE_LEFT
+                                val t = size.height * PC_GUIDE_TOP
+                                val r = size.width * PC_GUIDE_RIGHT
+                                val bt = size.height * PC_GUIDE_BOTTOM
+                                val dim = Color.Black.copy(alpha = 0.45f)
+                                drawRect(dim, androidx.compose.ui.geometry.Offset(0f, 0f), androidx.compose.ui.geometry.Size(size.width, t))
+                                drawRect(dim, androidx.compose.ui.geometry.Offset(0f, bt), androidx.compose.ui.geometry.Size(size.width, size.height - bt))
+                                drawRect(dim, androidx.compose.ui.geometry.Offset(0f, t), androidx.compose.ui.geometry.Size(l, bt - t))
+                                drawRect(dim, androidx.compose.ui.geometry.Offset(r, t), androidx.compose.ui.geometry.Size(size.width - r, bt - t))
+                                drawRect(
+                                    color = Color(0xFF4ADE80),
+                                    topLeft = androidx.compose.ui.geometry.Offset(l, t),
+                                    size = androidx.compose.ui.geometry.Size(r - l, bt - t),
+                                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.5f)
+                                )
+                            }
+                        } else {
+                            Text("카메라 권한이 필요합니다.", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Surface(
+                            modifier = Modifier.align(Alignment.TopCenter).padding(top = 4.dp),
+                            shape = RoundedCornerShape(9.dp),
+                            color = PcGreenDark.copy(alpha = 0.88f)
+                        ) {
+                            Text(
+                                "초록 틀 안에 상품조회 화면을 맞춰 주세요",
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                                color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Black
+                            )
+                        }
+                    }
+                },
+                onAskCamera = { permissionLauncher.launch(Manifest.permission.CAMERA) },
+                onSkip = {
+                    if (fixOrder.size > 1) {
+                        fixOrder = fixOrder.drop(1) + fixOrder.first()
+                        engine.fixSeenMs = System.currentTimeMillis()
+                        showToast("건너뛰었습니다. 맨 아래로 보냈습니다.")
+                    }
+                },
+                onClose = { closeFixMode() }
+            )
         }
     }
 
@@ -3288,7 +3637,19 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
         }
     }
 
-    if (showPageFull) {
+    if (showPageFull && half != 0) {
+        PcDialogFrame(onDismiss = { showPageFull = false; engine.resetAll() }) {
+            Text("반쪽 용지가 가득 찼습니다", fontSize = 16.sp, fontWeight = FontWeight.Black, color = PcTextDark)
+            Text(
+                "반쪽 인쇄 기능은 페이지 넘김 기능이 없으니, 칸을 모두 채우면 PDF로 저장 후 다음 사용하실 페이지를 선택하시기 바랍니다.",
+                fontSize = 13.sp, color = PcTextDark
+            )
+            PcSmallButton("확인", Modifier.fillMaxWidth()) {
+                showPageFull = false
+                engine.resetAll()
+            }
+        }
+    } else if (showPageFull) {
         PcDialogFrame(onDismiss = { showPageFull = false }) {
             Text("${pages}페이지가 가득 찼습니다", fontSize = 16.sp, fontWeight = FontWeight.Black, color = PcTextDark)
             Text(
