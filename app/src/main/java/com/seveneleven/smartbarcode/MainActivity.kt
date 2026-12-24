@@ -98,6 +98,8 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -1953,7 +1955,8 @@ fun SmartBarcodeApp(
         }
     }
 
-    var activeTab by remember { mutableIntStateOf(0) }
+    var activeTab by remember { mutableIntStateOf(-1) }   // -1 = 홈 화면
+    var showPromoMaster by remember { mutableStateOf(false) }   // 마스터 모드(버전 글자를 길게 누르면 열림)
     var scannerReady by remember { mutableStateOf(false) }
 
     // ===== 뒤로가기 종료 확인 팝업 =====
@@ -2195,6 +2198,21 @@ fun SmartBarcodeApp(
             } catch (_: Exception) {
             }
         }
+    }
+
+    // 폐기달력 아침 브리핑: 앱을 켜면(하루 한 번) 확인해야 할 폐기 건수를 음성으로 안내
+    // 오늘 할 일 알림 예약 (앱을 켤 때마다 다음 알림 시각을 다시 맞춘다)
+    LaunchedEffect(Unit) {
+        BriefingNotifier.scheduleNext(context)
+    }
+
+    // (음성 준비 신호가 늦거나 오지 않아도 앱 시작 2.5초 뒤에는 한 번 시도한다)
+    LaunchedEffect(Unit) {
+        delay(2500)
+        hmBriefing(context, soundHelper, alarms)
+    }
+    LaunchedEffect(scannerReady) {
+        if (scannerReady) hmBriefing(context, soundHelper, alarms)
     }
 
     // 행사기간 입력칸에 값이 들어오는 순간 (바코드/QR 생성 후) 알람 안내 팝업
@@ -2467,6 +2485,20 @@ fun SmartBarcodeApp(
         val today = LocalDate.now()
 
         if (periodStr.isEmpty()) return
+
+        // 마스터 폰: 1일~15일 기간행사 태그는 기간행사 등록 대기 목록에 자동으로 담는다 (마스터 폰이 아니면 아무 일도 없음)
+        try {
+            val (ps, pe) = parsePeriodRangeToDates(periodStr, today)
+            // 바코드를 못 읽은 프레임에서는, 지금 보는 태그와 같은 제품일 때만 직전 바코드를 쓴다 (다른 제품 바코드가 섞이지 않게)
+            val sameTag = info.name.isBlank() || parsedName.contains(info.name.take(4))
+            val code = info.barcode.filter { it.isDigit() }.ifBlank { if (sameTag) barcodeInput.filter { it.isDigit() } else "" }
+            val nm = info.name.ifBlank { parsedName }
+            if (promoAutoStage(context, code, nm, info.eventInfo, ps, pe)) {
+                android.widget.Toast.makeText(context, "기간행사 등록 목록에 담았습니다: " + nm.take(20), android.widget.Toast.LENGTH_SHORT).show()
+            }
+        } catch (_: Exception) {
+        }
+
         val endDate = parseEventEndDate(periodStr, today) ?: return
         val dedupeKey = "${info.barcode}|${info.name}|$periodStr"
         if (dedupeKey in checkedPeriodKeys) return
@@ -2534,11 +2566,27 @@ fun SmartBarcodeApp(
         }
     }
 
+    // 홈이 아닌 화면에서 뒤로가기를 누르면 앱이 닫히지 않고 홈으로 간다
+    androidx.activity.compose.BackHandler(enabled = activeTab != -1) {
+        activeTab = -1
+    }
+
+    val openTab: (Int) -> Unit = { t: Int ->
+        if (t == 1) {
+            stockItems = storePrefs.loadStockItems()
+        }
+        activeTab = t
+    }
+
     val headerTitle = when (activeTab) {
+        -1 -> "경영주 도우미"
         0 -> "스마트 바코드·QR 생성기"
         1 -> "재고 확인/조회"
         2 -> "발주 알람 설정"
-        else -> "프라이스카드 인쇄"
+        3 -> "프라이스카드 인쇄"
+        5 -> "이번 달 기간행사 공지"
+        6 -> "진열상품메모장"
+        else -> "폐기달력 · 지원폐기 등록"
     }
 
     fun applyConfirmedBarcode(digits: String) {
@@ -2760,7 +2808,7 @@ fun SmartBarcodeApp(
                                 )
                             }
                             Spacer(modifier = Modifier.width(8.dp))
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = headerTitle,
                                     fontSize = 14.sp,
@@ -2774,51 +2822,11 @@ fun SmartBarcodeApp(
                                     color = TextSub
                                 )
                             }
+                            if (activeTab != -1) {
+                                HomeIconButton(onClick = { activeTab = -1 })
+                            }
                         }
 
-                        Spacer(modifier = Modifier.height(6.dp))
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(SoftGreen)
-                                .border(1.dp, BorderMint, RoundedCornerShape(14.dp))
-                                .padding(2.dp),
-                            horizontalArrangement = Arrangement.spacedBy(1.dp)
-                        ) {
-                            TabPillButton(
-                                text = "📷 바코드·QR",
-                                selected = activeTab == 0,
-                                modifier = Modifier.weight(1f),
-                                onClick = { activeTab = 0 }
-                            )
-                            TabPillButton(
-                                text = "📦 재고 확인/조회",
-                                selected = activeTab == 1,
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    stockItems = storePrefs.loadStockItems()
-                                    activeTab = 1
-                                }
-                            )
-                            TabPillButton(
-                                text = "⏰ 발주알람",
-                                selected = activeTab == 2,
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    activeTab = 2
-                                }
-                            )
-                            TabPillButton(
-                                text = "🏷️ 프라이스인쇄",
-                                selected = activeTab == 3,
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    activeTab = 3
-                                }
-                            )
-                        }
                     }
                 }
             },
@@ -2852,7 +2860,12 @@ fun SmartBarcodeApp(
                                 text = "v$appVersionName",
                                 color = TextSub,
                                 fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.pointerInput(Unit) {
+                                    detectTapGestures(
+                                        onLongPress = { showPromoMaster = true }
+                                    )
+                                }
                             )
                         }
                     }
@@ -2865,6 +2878,7 @@ fun SmartBarcodeApp(
                 }
             }
         ) { innerPadding ->
+            if (showPromoMaster) PromoMasterDialog(soundHelper = soundHelper, onClose = { showPromoMaster = false })
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -2957,6 +2971,27 @@ fun SmartBarcodeApp(
 
                     3 -> {
                         PriceCardTabContent(soundHelper = soundHelper)
+                    }
+
+                    4 -> {
+                        DisposalTabContent(soundHelper = soundHelper)
+                    }
+
+                    5 -> {
+                        PromoNoticeTabContent()
+                    }
+
+                    6 -> {
+                        ForgetSolverTabContent(onClose = { activeTab = -1 })
+                    }
+
+                    -1 -> {
+                        HomeTabContent(
+                            alarms = alarms,
+                            stockCount = stockItems.size,
+                            soundHelper = soundHelper,
+                            onOpen = openTab
+                        )
                     }
 
                     else -> {

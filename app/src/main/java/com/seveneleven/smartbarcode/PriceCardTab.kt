@@ -13,6 +13,8 @@ import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -247,6 +249,10 @@ private fun pcCropToGuideFrame(imageProxy: ImageProxy, viewW: Int, viewH: Int): 
 // ---------------------------------------------------------------------
 //  저장소 (앱을 껐다 켜도 목록 유지)
 // ---------------------------------------------------------------------
+// 홈 화면에서 쓰는 요약: 담아 둔 가격표 개수
+internal fun pcSavedCount(context: Context): Int =
+    try { PcStore(context).loadItems().size } catch (_: Exception) { 0 }
+
 private class PcStore(context: Context) {
     private val prefs = context.getSharedPreferences("price_card_store", Context.MODE_PRIVATE)
 
@@ -3715,5 +3721,343 @@ internal fun PriceCardTabContent(soundHelper: SoundAndTtsHelper) {
                 }
             }
         }
+    }
+}
+
+
+// ---------------------------------------------------------------------
+//  한 상품만 스캔하는 창 (폐기달력 등 다른 화면에서 사용)
+//   mode 0: 상품 스캔 - 행사태그, 가격표, 바코드인쇄 용지, 상품 바코드, 상품조회 화면 모두 읽는다
+//   mode 1: 상품조회 화면으로 수정 - expectedCode 가 있으면 화면의 바코드가 같아야 한다
+// ---------------------------------------------------------------------
+private class PcQuickState {
+    var scannerCode = ""
+    var scannerMs = 0L
+    var cand = ""
+    var candCount = 0
+    var candStartMs = 0L
+    var prodCand = ""
+    var prodCount = 0
+    val names = PcTally()
+    val volumes = PcTally()
+    val nameVoter = StableVoter(2)
+    val volumeVoter = StableVoter(2)
+    var name = ""
+    var volume = ""
+    @Volatile var motionMs = 0L
+    var seenMs = 0L
+    var remindMs = 0L
+    var mismatchMs = 0L
+    @Volatile var done = false
+
+    fun resetCandidate(code: String) {
+        cand = code
+        candCount = 1
+        candStartMs = System.currentTimeMillis()
+        names.clear()
+        volumes.clear()
+        nameVoter.reset()
+        volumeVoter.reset()
+        name = ""
+        volume = ""
+    }
+}
+
+@Composable
+internal fun PcQuickScanDialog(
+    mode: Int,
+    expectedCode: String,
+    soundHelper: SoundAndTtsHelper,
+    onResult: (String, String, String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val store = remember { PcStore(context) }
+    val memory = remember { store.loadMemory() }
+    val st = remember { PcQuickState() }
+    val barcodeImg = remember(expectedCode, mode) {
+        if (mode == 1 && expectedCode.length >= 8) {
+            try {
+                pcBarcodeBitmap(context, expectedCode).asImageBitmap()
+            } catch (_: Exception) {
+                null
+            }
+        } else null
+    }
+    var status by remember {
+        mutableStateOf(
+            if (mode == 1) "상품조회 화면을 초록 틀에 맞춰 주세요."
+            else "태그나 상품 바코드를 초록 틀에 맞춰 주세요."
+        )
+    }
+    var hasCam by remember {
+        mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+    }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok -> hasCam = ok }
+
+    LaunchedEffect(Unit) {
+        st.seenMs = System.currentTimeMillis()
+        if (!hasCam) launcher.launch(Manifest.permission.CAMERA)
+        PcCropHolder.gapMs = 50L
+    }
+    DisposableEffect(Unit) {
+        onDispose { PcCropHolder.gapMs = 100L }
+    }
+
+    fun speak(msg: String) {
+        try {
+            soundHelper.speak(msg, interrupt = true)
+        } catch (_: Exception) {
+        }
+    }
+
+    fun finish(code: String, name: String, volume: String, learn: Boolean) {
+        if (st.done) return
+        st.done = true
+        if (learn && name.isNotEmpty()) {
+            try {
+                store.remember(code, name, volume)
+            } catch (_: Exception) {
+            }
+        }
+        try {
+            PleasantTonePlayer.playScanChime()
+        } catch (_: Exception) {
+        }
+        Handler(Looper.getMainLooper()).post { onResult(code, name, volume) }
+    }
+
+    fun handle(vt: MlText) {
+        if (st.done) return
+        val now = System.currentTimeMillis()
+        val plain = vt.text.replace(" ", "").replace("\u00A0", "")
+        val inquiry = plain.contains("운영재고") || plain.contains("매가") || plain.contains("상품조회")
+
+        if (mode == 1) {
+            if (inquiry) {
+                st.seenMs = now
+            } else if (now - st.seenMs > 6000L && now - st.remindMs > 10000L) {
+                st.remindMs = now
+                status = "상품조회 화면을 비춰주세요."
+                speak("상품조회 화면을 비춰주세요.")
+            }
+        }
+        if (now - st.motionMs < 150L) {
+            st.candCount = 0
+            return
+        }
+        val textCode = pcPickCodeFromText(plain)
+        val scanCode = if (st.scannerCode.isNotEmpty() && now - st.scannerMs < 800L) st.scannerCode else ""
+
+        if (mode == 1 && !inquiry) {
+            st.cand = ""
+            st.candCount = 0
+            return
+        }
+
+        // 상품조회 화면
+        if (inquiry) {
+            val code = if (scanCode.isNotEmpty()) scanCode else textCode
+            if (code.isEmpty()) return
+            if (mode == 1 && expectedCode.isNotEmpty() && code != expectedCode) {
+                if (now - st.mismatchMs > 3000L) {
+                    st.mismatchMs = now
+                    st.seenMs = now
+                    try {
+                        PleasantTonePlayer.vibrateNow(context)
+                        PleasantTonePlayer.playSoftAlert()
+                    } catch (_: Exception) {
+                    }
+                    status = "바코드가 일치하지 않습니다. 화면의 바코드를 스캔해주세요."
+                    speak("바코드가 일치하지 않습니다. 화면의 바코드를 스캔해주세요.")
+                }
+                return
+            }
+            if (code == st.cand) st.candCount += 1 else st.resetCandidate(code)
+            if (st.candCount < 2) return
+            val info = parseProductInquiryScreen(vt, code)
+            st.nameVoter.feed(info.name)?.let { st.name = it }
+            st.volumeVoter.feed(info.volume)?.let { st.volume = it }
+            val mem = memory[code]
+            val nm = if (mode == 1) st.name.trim() else (mem?.first ?: st.name).trim()
+            val vl = if (mode == 1) st.volume.trim() else (mem?.second ?: st.volume).trim()
+            if (nm.isNotEmpty()) finish(code, nm, vl, true)
+            return
+        }
+
+        // 행사태그 / 가격표 / 바코드인쇄 용지
+        var labelCode = if (scanCode.isNotEmpty()) scanCode else textCode
+        val priceLineSeen = vt.textBlocks.flatMap { it.lines }.any { ln ->
+            val t = ln.text.replace(" ", "").replace("\u00A0", "")
+            t.length <= 10 && Regex("^[^\\d]{0,2}\\d{1,3}[,.]\\d{3}$").matches(t)
+        }
+        if (labelCode.isEmpty() && PcCropHolder.w > 0 &&
+            (priceLineSeen || Regex("\\d,\\d{3}\\s*원").containsMatchIn(plain) ||
+                    Regex("20\\d\\d[-.]\\d\\d[-.]\\d\\d").containsMatchIn(plain) || plain.contains("코리아세븐"))
+        ) {
+            labelCode = pcPrintedCode(vt, PcCropHolder.w, PcCropHolder.h)
+        }
+        var label = if (labelCode.isNotEmpty())
+            (pcParseLabel(vt, labelCode) ?: pcParseLabelNoCode(vt)?.takeIf { it.priceWon > 0 })
+        else null
+        var tagCode = ""
+        if ((label == null || label.priceWon == 0) && PcCropHolder.w > 0) {
+            val tg = try {
+                parseEventTagForPriceCard(vt, labelCode, PcCropHolder.w, PcCropHolder.h, PcCropHolder.bmp)
+            } catch (_: Exception) {
+                null
+            }
+            if (tg != null) {
+                val tc = pcCodeFromTag(tg.barcode)
+                val useCode = if (tc.isNotEmpty()) tc else labelCode
+                val tp = pcParsePrice(tg.price)
+                val tn = tg.name.trim().replace(" ", "")
+                val ok = useCode.isNotEmpty() && ((tn.isNotEmpty() && tp > 0) || (label == null && (tn.isNotEmpty() || tp > 0)))
+                if (ok) {
+                    labelCode = useCode
+                    if (tc.isNotEmpty()) tagCode = tc
+                    label = PcLabelInfo(tn, tg.volume.replace(" ", ""), tp)
+                }
+            }
+        }
+        val labelHint = labelCode.isNotEmpty() &&
+                (Regex("당\\d*[,.]?\\d*원").containsMatchIn(plain) ||
+                        Regex("20\\d\\d[-.]\\d\\d[-.]\\d\\d").containsMatchIn(plain) ||
+                        plain.contains("코리아세븐") || plain.contains("7-eleven", true) || plain.contains("eleven.co", true) ||
+                        priceLineSeen)
+        val hasContext = label != null || labelHint
+
+        // 제품 자체의 바코드만 보이는 경우
+        if (!hasContext) {
+            val pc = if (scanCode.isNotEmpty()) scanCode else textCode
+            if (pc.isEmpty()) {
+                st.prodCount = 0
+                return
+            }
+            if (pc == st.prodCand) st.prodCount += 1 else {
+                st.prodCand = pc
+                st.prodCount = 1
+            }
+            if (st.prodCount >= 4) {
+                val mem = memory[pc] ?: pcKnownProduct(pc)
+                finish(pc, mem?.first ?: "", mem?.second ?: "", false)
+            }
+            return
+        }
+
+        val code = if (tagCode.isNotEmpty()) tagCode else if (scanCode.isNotEmpty()) scanCode else if (textCode.isNotEmpty()) textCode else labelCode
+        if (code.isEmpty()) return
+        if (code == st.cand) st.candCount += 1 else st.resetCandidate(code)
+        if (st.candCount < 3) return
+        st.names.add(label?.name)
+        st.volumes.add(label?.volume)
+        val mem0 = memory[code] ?: pcKnownProduct(code)
+        val waited = now - st.candStartMs
+        val strict = (mem0?.first ?: st.names.best(2, 0.34f, true)).trim()
+        val nm = if (strict.isNotEmpty() || waited <= 1000L) strict else st.names.best(1, 0f, true).trim()
+        val vl = (mem0?.second ?: st.volumes.best(2, 0.4f)).trim()
+        if (nm.isNotEmpty() || waited > 2500L) finish(code, nm, vl, false)
+    }
+
+    val frameState = rememberUpdatedState({ vt: MlText -> handle(vt) })
+    val onTextCallback: (MlText) -> Unit = { vt -> frameState.value(vt) }
+    val onBarcodeCallback: (String) -> Unit = { raw ->
+        val clean = if (raw.length == 13 && isValidEan13(raw)) raw
+        else if (raw.length == 12 && isValidUpcA(raw)) raw
+        else if (raw.length == 8 && pcValidEan8(raw)) raw
+        else ""
+        if (clean.isNotEmpty()) {
+            st.scannerCode = clean
+            st.scannerMs = System.currentTimeMillis()
+        }
+    }
+
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = Color.White,
+            border = BorderStroke(2.dp, PcGreen),
+            modifier = Modifier.fillMaxWidth(0.94f)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    if (mode == 1) "상품조회 화면으로 수정" else "바코드 스캔",
+                    fontSize = 17.sp, fontWeight = FontWeight.Black, color = PcTextDark
+                )
+                Text(
+                    if (mode == 1) {
+                        if (expectedCode.isNotEmpty()) "아래 바코드를 포스에서 스캔해 상품조회 화면을 연 뒤 카메라에 비추면 바로 수정됩니다."
+                        else "상품조회 화면을 비추면 바코드와 상품명이 화면 기준으로 입력됩니다."
+                    } else "행사태그, 가격표, 바코드인쇄 용지, 상품 바코드, 상품조회 화면을 비추면 상품명과 바코드가 입력됩니다.",
+                    fontSize = 11.sp, color = PcTextSub
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(210.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(PcTextDark)
+                        .border(3.dp, PcGreen, RoundedCornerShape(14.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (hasCam) {
+                        PcCameraView(onText = onTextCallback, onBarcode = onBarcodeCallback, onMotion = { st.motionMs = System.currentTimeMillis() })
+                        androidx.compose.foundation.Canvas(modifier = Modifier.fillMaxSize()) {
+                            val l = size.width * PC_GUIDE_LEFT
+                            val t = size.height * PC_GUIDE_TOP
+                            val r = size.width * PC_GUIDE_RIGHT
+                            val bt = size.height * PC_GUIDE_BOTTOM
+                            val dim = Color.Black.copy(alpha = 0.45f)
+                            drawRect(dim, androidx.compose.ui.geometry.Offset(0f, 0f), androidx.compose.ui.geometry.Size(size.width, t))
+                            drawRect(dim, androidx.compose.ui.geometry.Offset(0f, bt), androidx.compose.ui.geometry.Size(size.width, size.height - bt))
+                            drawRect(dim, androidx.compose.ui.geometry.Offset(0f, t), androidx.compose.ui.geometry.Size(l, bt - t))
+                            drawRect(dim, androidx.compose.ui.geometry.Offset(r, t), androidx.compose.ui.geometry.Size(size.width - r, bt - t))
+                            drawRect(
+                                color = Color(0xFF4ADE80),
+                                topLeft = androidx.compose.ui.geometry.Offset(l, t),
+                                size = androidx.compose.ui.geometry.Size(r - l, bt - t),
+                                style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.5f)
+                            )
+                        }
+                    } else {
+                        Text("카메라 권한이 필요합니다.", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                // 수정 모드: 등록된 바코드를 화면 아래에 만들어 둔다 (포스에서 스캔해 상품조회 화면을 연 뒤 카메라에 비추면 바로 수정)
+                if (mode == 1 && barcodeImg != null) {
+                    androidx.compose.foundation.Image(
+                        bitmap = barcodeImg,
+                        contentDescription = "바코드",
+                        contentScale = androidx.compose.ui.layout.ContentScale.FillWidth,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .border(1.dp, PcBorderMint, RoundedCornerShape(8.dp))
+                    )
+                }
+                Text(status, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = PcGreenDark)
+                PcSmallButton("취소", Modifier.fillMaxWidth(), filled = false) { onDismiss() }
+            }
+        }
+    }
+}
+
+
+// 다른 화면(폐기달력 공유 등)에서 쓰는 POS 스캔용 바코드 그림
+internal fun pcBarcodeBitmap(context: Context, code: String): Bitmap = PcRenderer(context).renderBarcodeBitmap(code)
+
+
+// 바코드로 상품명 찾기 (저장된 기억 -> 기본 상품표). 없으면 빈 글자
+internal fun pcLookupName(context: Context, code: String): String {
+    return try {
+        val mem = PcStore(context).loadMemory()[code] ?: pcKnownProduct(code)
+        if (mem == null) "" else (mem.first + mem.second).trim()
+    } catch (_: Exception) {
+        ""
     }
 }
